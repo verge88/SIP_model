@@ -3,7 +3,7 @@ import csv,json,sys
 from pathlib import Path
 out=Path(sys.argv[1])
 m=json.loads((out/"metrics.json").read_text())
-keys=["frame","time","src","dst","sport","dport","method","status","call","seq","cseq"]
+keys=["frame","time","src","dst","sport","dport","method","status","call","seq","cseq","payload"]
 with (out/"sip_frames.tsv").open() as f:
     rows=[dict(zip(keys,line.rstrip("\n").split("\t"))) for line in f]
 def leg(src,dst,sport,dport):
@@ -27,11 +27,32 @@ q=leg("127.0.0.2","127.0.0.3",5060,5091)
 ans=leg("127.0.0.3","127.0.0.2",5091,5060)
 q2=leg("127.0.0.1","127.0.0.2",5090,5060)
 ans2=leg("127.0.0.2","127.0.0.1",5060,5090)
+def header(r,name):
+    raw=bytes.fromhex(r["payload"].replace(":",""))
+    head=raw.split(b"\r\n\r\n",1)[0].decode("ascii")
+    return [v.strip() for line in head.split("\r\n")[1:] if ":" in line
+            for key,v in [line.split(":",1)] if key.lower()==name.lower()]
+missing=[]
 for k in kies:
     pair=(k["call_id"],"1")
-    assert pair in {(r["call"],r["seq"]) for r in q if r["method"]=="OPTIONS"}
-    assert pair in {(r["call"],r["seq"]) for r in q2 if r["method"]=="OPTIONS"}
-    assert pair in ok(ans,"OPTIONS") and pair in ok(ans2,"OPTIONS")
+    for label,leg_rows,is_request in (("master_to_proxy",q2,True),("proxy_to_slave",q,True),
+                                        ("slave_to_proxy",ans,False),("proxy_to_master",ans2,False)):
+        matched=[r for r in leg_rows if (r["call"],r["seq"])==pair and
+                 (r["method"]=="OPTIONS" if is_request else r["status"]=="200" and r["cseq"]=="OPTIONS")]
+        field="X-CU-Request" if is_request else "X-CU-Response"
+        expected=k["request_header"] if is_request else k["response_header"]
+        if not matched or not all(header(r,field)==[expected] for r in matched):
+            missing.append({"cycle":k["cycle"],"call_id":k["call_id"],"leg":label,
+                            "frames":[r["frame"] for r in matched],
+                            "problem":"missing transaction" if not matched else "header mismatch"})
+diag={"expected_kie":len(kies),"missing_or_mismatched":missing,
+      "observed_options":{"master_to_proxy":sum(r["method"]=="OPTIONS" for r in q2),
+                          "proxy_to_slave":sum(r["method"]=="OPTIONS" for r in q),
+                          "slave_to_proxy_200":len(ok(ans,"OPTIONS")),
+                          "proxy_to_master_200":len(ok(ans2,"OPTIONS"))}}
+(out/"pcap_diagnostics.json").write_text(json.dumps(diag,indent=2))
+print("PCAP_DIAGNOSTICS",json.dumps(diag),flush=True)
+assert not missing,missing
 # Compare first observed INVITE and 200 at the proxy ingress. No retransmission double counts.
 first={}
 for r in to_proxy:

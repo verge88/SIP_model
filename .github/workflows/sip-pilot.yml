@@ -57,12 +57,13 @@ jobs:
               ip route show >> "$out/network.txt"
               kamailio -DD -E -f "$PWD/lab/kamailio.cfg" > "$out/kamailio.log" 2>&1 &
               proxy=$!
-              tcpdump -i lo -B 4096 -U -s 0 -w "$out/traffic.pcap" "udp and (port 5060 or port 5070 or port 5080 or port 5090 or port 5091)" > "$out/capture.log" 2>&1 &
+              tcpdump -i lo --immediate-mode -B 4096 -U -s 0 -w "$out/traffic.pcap" "udp and (port 5060 or port 5070 or port 5080 or port 5090 or port 5091)" > "$out/capture.log" 2>&1 &
               cap=$!
-              cleanup() { kill -INT "$cap" 2>/dev/null || true; wait "$cap" || true; kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; }
+              cleanup() { sleep 2; kill -INT "$cap" 2>/dev/null || true; wait "$cap" || true; kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; }
               trap cleanup EXIT
               sleep 2
               kill -0 "$proxy"
+              kill -0 "$cap"
               timeout 60 python3 -u lab/sip_lab.py --replicate "$1" --mode "$2" --out "$out"
             ' bash "$REPLICATE" "$mode" || rc=1
             sudo chown -R "$(id -u):$(id -g)" "$out"
@@ -81,7 +82,7 @@ jobs:
           for mode in baseline coexistence; do
             out=results/$mode
             if ! test -s "$out/traffic.pcap"; then rc=1; continue; fi
-            tshark -r "$out/traffic.pcap" -d udp.port==5060,sip -d udp.port==5070,sip -d udp.port==5080,sip -d udp.port==5090,sip -d udp.port==5091,sip -Y sip -T fields -E occurrence=f -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e udp.srcport -e udp.dstport -e sip.Method -e sip.Status-Code -e sip.Call-ID -e sip.CSeq.seq -e sip.CSeq.method > "$out/sip_frames.tsv" || rc=1
+            tshark -r "$out/traffic.pcap" -d udp.port==5060,sip -d udp.port==5070,sip -d udp.port==5080,sip -d udp.port==5090,sip -d udp.port==5091,sip -Y sip -T fields -E occurrence=f -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e udp.srcport -e udp.dstport -e sip.Method -e sip.Status-Code -e sip.Call-ID -e sip.CSeq.seq -e sip.CSeq.method -e udp.payload > "$out/sip_frames.tsv" || rc=1
             python3 lab/check_pcap.py "$out" || rc=1
             cat "$out/capture.log"
           done
