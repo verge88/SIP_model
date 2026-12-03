@@ -24,11 +24,20 @@ jobs:
           sudo apt-get install -y --no-install-recommends kamailio sip-tester tcpdump tshark
           mkdir -p results
           dpkg-query -W kamailio sip-tester tcpdump tshark > results/versions.txt
-          kamailio -V >> results/versions.txt 2>&1
-          sipp -v >> results/versions.txt 2>&1
           uname -a >> results/versions.txt
           lscpu > results/cpu.txt
-          sudo kamailio -c -f "$PWD/lab/kamailio.cfg"
+      - name: Verify installed versions and proxy configuration
+        run: |
+          set -euxo pipefail
+          kamailio -V 2>&1 | tee -a results/versions.txt
+          # SIPp 3.7.2 intentionally returns EXIT_OTHER (99) for -v.
+          rc=0
+          sipp -v > results/sipp-version.txt 2>&1 || rc=$?
+          cat results/sipp-version.txt | tee -a results/versions.txt
+          echo "SIPp version command exit: $rc"
+          test "$rc" -eq 0 || test "$rc" -eq 99
+          grep -q "SIPp v" results/sipp-version.txt
+          sudo unshare -n bash -c 'ip link set lo up; kamailio -c -E -f "$PWD/lab/kamailio.cfg"' 2>&1 | tee results/kamailio-config-check.log
       - name: Paired baseline and coexistence trials in isolated namespaces
         env:
           REPLICATE: ${{ matrix.replicate }}
@@ -57,6 +66,11 @@ jobs:
               timeout 60 python3 -u lab/sip_lab.py --replicate "$1" --mode "$2" --out "$out"
             ' bash "$REPLICATE" "$mode" || rc=1
             sudo chown -R "$(id -u):$(id -g)" "$out"
+            if [ "$rc" -ne 0 ]; then
+              for log in kamailio uas uac; do
+                if test -f "$out/$log.log"; then tail -60 "$out/$log.log"; fi
+              done
+            fi
           done
           exit "$rc"
       - name: Independently decode and validate packet captures
