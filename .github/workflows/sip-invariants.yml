@@ -1,0 +1,90 @@
+name: SIP transaction invariant and report replay validation
+on:
+  push:
+    branches: [study/sip-transaction-invariants]
+    paths: ['lab/replay_invariants.py', '.github/workflows/sip-invariants.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1,2,3,4,5,6,7,8,9,10]
+        transport: [udp,tcp]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch validated NetEm capture evidence
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47133240780
+          name: sip-netem-${{ matrix.transport }}-${{ matrix.replicate }}
+          path: input
+      - name: Replay captured SIP transactions and frozen report-rule fixtures
+        env:
+          TRANSPORT: ${{ matrix.transport }}
+          REPLICATE: ${{ matrix.replicate }}
+        run: |
+          python3 -u lab/replay_invariants.py --root input --transport "$TRANSPORT" --replicate "$REPLICATE" --out results
+      - name: Preserve derived evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-invariants-${{ matrix.transport }}-${{ matrix.replicate }}
+          path: results/
+          retention-days: 90
+  aggregate:
+    needs: replay
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sip-invariants-*
+          path: collected
+      - name: Aggregate cohorts and report-rule validation
+        env:
+          JOB_RESULT: ${{ needs.replay.result }}
+        run: |
+          mkdir -p summary
+          python3 - <<'PY'
+          import csv,json,os
+          from pathlib import Path
+          metrics=[json.loads(p.read_text()) for p in Path("collected").glob("*/metrics.json")]
+          datasets={}
+          for filename in ("cohorts.csv","report_features.csv","report_checks.csv"):
+              rows=[]
+              for p in sorted(Path("collected").glob("*/"+filename)):
+                  with p.open() as f:rows.extend(csv.DictReader(f))
+              datasets[filename]=rows
+              if rows:
+                  with open("summary/"+filename,"w") as f:
+                      w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          c=datasets["cohorts.csv"];r=datasets["report_checks.csv"]
+          out={"source_run":47133240780,"source_type":"replay of previously validated PCAP","report_interventions":"offline counterfactual fixtures, not live attacks","replicates":len(metrics),"source_phases":sum(m["scenarios"] for m in metrics),"cohorts":len(c),"report_windows":len(datasets["report_features.csv"]),"checks":len(r),"transactions":{},"report_rules":{}}
+          for t in ("udp","tcp"):
+              out["transactions"][t]={};out["report_rules"][t]={}
+              for scenario in ("clean","delay10","delay40","jitter20","loss05","loss2"):
+                  rr=[x for x in c if x["transport"]==t and x["scenario"]==scenario]
+                  out["transactions"][t][scenario]={k:sum(int(x[k]) for x in rr) for k in ("invite","forward_invite","return_200","egress_200","ack_ingress","ack_forward","bye_ingress","bye_forward","bye_return_200","bye_egress_200","missing_ack","missing_forward_ack","missing_forward_invite","missing_forward_200")}
+              for case in ("honest","sum_corrupt","ratio_corrupt","consistent_false","missing_delivery","observer_outage"):
+                  rr=[x for x in r if x["transport"]==t and x["case"]==case]
+                  out["report_rules"][t][case]={"phases":len(rr),"phases_with_intervention_alarm":sum(int(x["intervention_alarms"])>0 for x in rr),**{k:sum(int(x[k]) for x in rr) for k in ("windows","intervention_windows","raw_votes","intervention_alarms","other_alarms")}}
+          out["complete"]=len(metrics)==20 and len({(m["replicate"],m["transport"]) for m in metrics})==20 and all(m["passed"] for m in metrics) and out["source_phases"]==120 and len(r)==720 and len(c)==sum(m["cohorts"] for m in metrics) and len(datasets["report_features.csv"])==sum(m["report_windows"] for m in metrics) and os.environ["JOB_RESULT"]=="success"
+          Path("summary/aggregate.json").write_text(json.dumps(out,indent=2))
+          print(json.dumps(out,indent=2))
+          if not out["complete"]:raise SystemExit("Incomplete replay; partial evidence retained")
+          PY
+      - name: Preserve summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-invariants-summary
+          path: summary/
+          retention-days: 90
