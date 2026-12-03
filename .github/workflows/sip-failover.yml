@@ -1,0 +1,157 @@
+name: SIP KIE warm standby failover study
+on:
+  push:
+    branches: [study/sip-kie-failover]
+    paths: ['lab/**', '.github/workflows/sip-failover.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1,2,3,4,5,6,7,8,9,10]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real SIP software
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends kamailio sip-tester tcpdump tshark
+          mkdir -p results
+          dpkg-query -W kamailio sip-tester tcpdump tshark > results/versions.txt
+          uname -a >> results/versions.txt
+          lscpu > results/cpu.txt
+      - name: Verify installed versions and proxy configuration
+        run: |
+          set -euxo pipefail
+          kamailio -V 2>&1 | tee -a results/versions.txt
+          # SIPp 3.7.2 intentionally returns EXIT_OTHER (99) for -v.
+          rc=0
+          sipp -v > results/sipp-version.txt 2>&1 || rc=$?
+          cat results/sipp-version.txt | tee -a results/versions.txt
+          echo "SIPp version command exit: $rc"
+          test "$rc" -eq 0 || test "$rc" -eq 99
+          grep -q "SIPp v" results/sipp-version.txt
+          sudo unshare -n bash -c 'ip link set lo up; kamailio -c -E -f "$PWD/lab/kamailio_failover.cfg"' 2>&1 | tee results/kamailio-config-check.log
+      - name: Paired control and crash restart trials in isolated namespaces
+        env:
+          REPLICATE: ${{ matrix.replicate }}
+        run: |
+          set -uo pipefail
+          rc=0
+          modes="control crash_restart"
+          if (( REPLICATE % 2 == 0 )); then modes="crash_restart control"; fi
+          for mode in $modes; do
+            out=results/$mode
+            mkdir -p "$out"
+            sudo unshare -n bash -c '
+              set -euo pipefail
+              ip link set lo up
+              out=results/$2
+              ip addr show > "$out/network.txt"
+              ip route show >> "$out/network.txt"
+              kamailio -DD -E -f "$PWD/lab/kamailio_failover.cfg" > "$out/kamailio.log" 2>&1 &
+              proxy=$!
+              tcpdump -i lo -B 65536 -U -s 0 -w "$out/traffic.pcap" "udp and (port 5060 or port 5070 or port 5080 or port 5090 or port 5091 or port 5092)" > "$out/capture.log" 2>&1 &
+              cap=$!
+              cleanup() { sleep 4; kill -INT "$cap" 2>/dev/null || true; wait "$cap" || true; kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; }
+              trap cleanup EXIT
+              sleep 2
+              kill -0 "$proxy"
+              kill -0 "$cap"
+              timeout 65 python3 -u lab/failover_lab.py --replicate "$1" --scenario "$2" --out "$out"
+            ' bash "$REPLICATE" "$mode" || rc=1
+            sudo chown -R "$(id -u):$(id -g)" "$out"
+            if [ "$rc" -ne 0 ]; then
+              for log in kamailio uas uac; do
+                if test -f "$out/$log.log"; then tail -60 "$out/$log.log"; fi
+              done
+            fi
+          done
+          exit "$rc"
+      - name: Independently decode and validate packet captures
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=0
+          for mode in control crash_restart; do
+            out=results/$mode
+            if ! test -s "$out/traffic.pcap"; then rc=1; continue; fi
+            tshark -r "$out/traffic.pcap" -d udp.port==5060,sip -d udp.port==5070,sip -d udp.port==5080,sip -d udp.port==5090,sip -d udp.port==5091,sip -d udp.port==5092,sip -Y sip -T fields -E occurrence=f -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e udp.srcport -e udp.dstport -e sip.Method -e sip.Status-Code -e sip.Call-ID -e sip.CSeq.seq -e sip.CSeq.method -e udp.payload > "$out/sip_frames.tsv" || rc=1
+            cat "$out/capture.log"
+            if ! grep -Fxq '0 packets dropped by kernel' "$out/capture.log"; then
+              echo "Capture loss or missing capture accounting"
+              rc=1
+              continue
+            fi
+            python3 lab/check_failover_pcap.py "$out" || rc=1
+          done
+          exit "$rc"
+      - name: Preserve raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-failover-${{ matrix.replicate }}
+          path: results/
+          retention-days: 90
+  aggregate:
+    needs: pilot
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sip-failover-*
+          path: collected
+      - name: Summarize failover trials and foreground latency
+        env:
+          JOB_RESULT: ${{ needs.pilot.result }}
+        run: |
+          mkdir -p summary
+          python3 - <<'PY'
+          import json,os,csv,statistics as st,random
+          from pathlib import Path
+          rows=[]
+          for p in Path("collected").glob("*/*/metrics.json"):
+              m=json.loads(p.read_text())
+              q=p.with_name("pcap_metrics.json")
+              if q.exists():m.update(json.loads(q.read_text()))
+              rows.append(m)
+          rows.sort(key=lambda r:(r["replicate"],r["scenario"]))
+          count=("calls_expected","unique_invite","unique_invite_2xx","unique_ack","unique_bye","transfers","primary_reports","reserve_reports","reserve_denials","restarted_primary_denials","accepted_responses","slave_decisions","kie_verified","slave_decisions_verified")
+          metrics=("call_median_ms","call_p95_ms","failover_ms","observation_gap_ms")
+          with open("summary/trials.csv","w") as f:
+              w=csv.DictWriter(f,fieldnames=["replicate","scenario","passed","pcap_verified",*count,*metrics],extrasaction="ignore");w.writeheader();w.writerows(rows)
+          out={"trials":len(rows),"passed":sum(bool(r["passed"] and r.get("pcap_verified")) for r in rows),"groups":{},"paired_latency_delta":{},"failed_trials":[r for r in rows if not(r["passed"] and r.get("pcap_verified"))]}
+          for scenario in ("control","crash_restart"):
+              rr=[r for r in rows if r["scenario"]==scenario]
+              d={"trials":len(rr),"passed":sum(bool(r["passed"] and r.get("pcap_verified")) for r in rr)}
+              for k in count:d[k]=sum(r.get(k,0) for r in rr)
+              for k in metrics:
+                  v=[r[k] for r in rr if r.get(k) is not None]
+                  d[k]={"mean":st.mean(v),"median":st.median(v),"min":min(v),"max":max(v)} if v else None
+              out["groups"][scenario]=d
+          valid={(r["replicate"],r["scenario"]):r for r in rows if r["passed"] and r.get("pcap_verified")}
+          rng=random.Random(1234)
+          for k in metrics[:2]:
+              v=[valid[n,"crash_restart"][k]-valid[n,"control"][k] for n in range(1,11) if (n,"control") in valid and (n,"crash_restart") in valid]
+              boot=sorted(st.mean(rng.choices(v,k=len(v))) for _ in range(5000)) if v else []
+              out["paired_latency_delta"][k]={"n":len(v),"mean":st.mean(v) if v else None,"bootstrap_95":[boot[124],boot[4874]] if boot else None}
+          out["complete"]=len(rows)==20 and len({(r["replicate"],r["scenario"]) for r in rows})==20 and out["passed"]==20 and os.environ["JOB_RESULT"]=="success"
+          Path("summary/aggregate.json").write_text(json.dumps(out,indent=2))
+          print(json.dumps(out,indent=2))
+          if not out["complete"]: raise SystemExit("Incomplete trial series; partial evidence retained")
+          PY
+      - name: Preserve summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-failover-summary
+          path: summary/
+          retention-days: 90
