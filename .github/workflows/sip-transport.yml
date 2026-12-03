@@ -1,0 +1,177 @@
+name: SIP KIE UDP TCP paired transport study
+on:
+  push:
+    branches: [study/sip-kie-transport]
+    paths: ['lab/**', '.github/workflows/sip-transport.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1,2,3,4,5,6,7,8,9,10]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real SIP software
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends kamailio sip-tester tcpdump tshark
+          mkdir -p results
+          dpkg-query -W kamailio sip-tester tcpdump tshark > results/versions.txt
+          uname -a >> results/versions.txt
+          lscpu > results/cpu.txt
+      - name: Verify installed versions and proxy configuration
+        run: |
+          set -euxo pipefail
+          kamailio -V 2>&1 | tee -a results/versions.txt
+          # SIPp 3.7.2 intentionally returns EXIT_OTHER (99) for -v.
+          rc=0
+          sipp -v > results/sipp-version.txt 2>&1 || rc=$?
+          cat results/sipp-version.txt | tee -a results/versions.txt
+          echo "SIPp version command exit: $rc"
+          test "$rc" -eq 0 || test "$rc" -eq 99
+          grep -q "SIPp v" results/sipp-version.txt
+          sudo unshare -n bash -c 'ip link set lo up; kamailio -c -E -f "$PWD/lab/kamailio_transport.cfg"' 2>&1 | tee results/kamailio-config-check.log
+      - name: Paired baseline and coexistence trials in isolated namespaces
+        env:
+          REPLICATE: ${{ matrix.replicate }}
+        run: |
+          set -uo pipefail
+          rc=0
+          phases=$(python3 -c 'import random,sys; p=[f"{t}-{m}" for t in ("udp","tcp") for m in ("baseline","coexistence")]; random.Random(int(sys.argv[1])).shuffle(p); print(" ".join(p))' "$REPLICATE")
+          echo "Randomized phase order: $phases"
+          for phase in $phases; do
+            transport=${phase%%-*}
+            mode=${phase#*-}
+            out=results/$phase
+            mkdir -p "$out"
+            sudo unshare -n bash -c '
+              set -euo pipefail
+              ip link set lo up
+              out=results/$3-$2
+              ip addr show > "$out/network.txt"
+              ip route show >> "$out/network.txt"
+              kamailio -DD -E -f "$PWD/lab/kamailio_transport.cfg" > "$out/kamailio.log" 2>&1 &
+              proxy=$!
+              tcpdump -i lo --immediate-mode -B 4096 -U -s 0 -w "$out/traffic.pcap" "(udp or tcp) and (port 5060 or port 5070 or port 5080 or port 5090 or port 5091)" > "$out/capture.log" 2>&1 &
+              cap=$!
+              cleanup() { sleep 2; kill -INT "$cap" 2>/dev/null || true; wait "$cap" || true; kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; }
+              trap cleanup EXIT
+              sleep 2
+              kill -0 "$proxy"
+              kill -0 "$cap"
+              timeout 80 python3 -u lab/sip_transport.py --replicate "$1" --mode "$2" --rate 50 --transport "$3" --out "$out"
+            ' bash "$REPLICATE" "$mode" "$transport" || rc=1
+            sudo chown -R "$(id -u):$(id -g)" "$out"
+            if [ "$rc" -ne 0 ]; then
+              for log in kamailio uas uac; do
+                if test -f "$out/$log.log"; then tail -60 "$out/$log.log"; fi
+              done
+            fi
+          done
+          exit "$rc"
+      - name: Independently decode and validate packet captures
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=0
+          for transport in udp tcp; do
+          for mode in baseline coexistence; do
+            out=results/$transport-$mode
+            if ! test -s "$out/traffic.pcap"; then rc=1; continue; fi
+            tshark -r "$out/traffic.pcap" -Y "tcp.len > 0 || udp.length > 8" -T fields -E occurrence=f -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e udp.srcport -e udp.dstport -e udp.payload -e tcp.stream -e tcp.seq -e tcp.payload > "$out/transport_frames.tsv" || rc=1
+            python3 lab/check_transport_pcap.py "$out" || rc=1
+            cat "$out/capture.log"
+          done
+          done
+          exit "$rc"
+      - name: Preserve raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-transport-${{ matrix.replicate }}
+          path: results/
+          retention-days: 90
+  aggregate:
+    needs: pilot
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sip-transport-*
+          path: collected
+      - name: Aggregate paired transport measurements
+        env:
+          JOB_RESULT: ${{ needs.pilot.result }}
+        run: |
+          mkdir -p summary
+          python3 - <<'PY'
+          import json,os,csv,statistics as st,random
+          from pathlib import Path
+          rows=[]
+          for p in Path("collected").glob("*/*/metrics.json"):
+              m=json.loads(p.read_text())
+              q=p.with_name("pcap_metrics.json")
+              if q.exists():m.update(json.loads(q.read_text()))
+              rows.append(m)
+          fields=["replicate","transport","rate","mode","passed","pcap_verified","calls_expected","uac_success","uac_failed","uas_success","uas_failed","unique_invite","unique_invite_2xx","unique_ack","unique_bye","call_actual_rate","call_span_s","call_median_ms","call_p95_ms","call_p99_ms","kie_expected","kie_attempted","kie_completed","kie_verified","concurrent_kie","kie_actual_rate","kie_schedule_p95_ms","kie_schedule_max_ms","median_kie_ms","p95_kie_ms","p99_kie_ms"]
+          rows.sort(key=lambda r:(r["replicate"],r["transport"],r["mode"]))
+          with open("summary/trials.csv","w") as f:
+              w=csv.DictWriter(f,fieldnames=fields,extrasaction="ignore");w.writeheader();w.writerows(rows)
+          out={"trials":len(rows),"passed":sum(bool(r["passed"] and r.get("pcap_verified")) for r in rows),"groups":{},"paired_latency_delta":{},"failed_trials":[r for r in rows if not(r["passed"] and r.get("pcap_verified"))]}
+          metrics=("call_median_ms","call_p95_ms","call_p99_ms","median_kie_ms","p95_kie_ms","p99_kie_ms")
+          rng=random.Random(1234)
+          for t in ("udp","tcp"):
+              out["groups"][t]={}
+              for mode in ("baseline","coexistence"):
+                  rr=[r for r in rows if r["transport"]==t and r["mode"]==mode]
+                  d={"trials":len(rr),"passed":sum(bool(r["passed"] and r.get("pcap_verified")) for r in rr)}
+                  for k in ("calls_expected","uac_success","uas_success","unique_invite","unique_invite_2xx","unique_ack","unique_bye","kie_expected","kie_attempted","kie_completed","kie_verified","concurrent_kie"):
+                      d[k]=sum(r.get(k,0) for r in rr)
+                  for k in (*metrics,"call_actual_rate","kie_actual_rate","kie_schedule_p95_ms","kie_schedule_max_ms"):
+                      vals=[r[k] for r in rr if r.get(k) is not None];d["mean_run_"+k]=st.mean(vals) if vals else None
+                  out["groups"][t][mode]=d
+          valid={(r["replicate"],r["transport"],r["mode"]):r for r in rows if r["passed"] and r.get("pcap_verified")}
+          contrasts=[("udp_kie",("udp","baseline"),("udp","coexistence")),
+                     ("tcp_kie",("tcp","baseline"),("tcp","coexistence")),
+                     ("tcp_minus_udp_baseline",("udp","baseline"),("tcp","baseline")),
+                     ("tcp_minus_udp_coexistence",("udp","coexistence"),("tcp","coexistence"))]
+          pairs=[]
+          for name,left,right in contrasts:
+              diffs={k:[] for k in metrics}
+              for n in range(1,11):
+                  a=valid.get((n,*left));b=valid.get((n,*right))
+                  if a is None or b is None:continue
+                  row={"replicate":n,"contrast":name}
+                  for k in metrics:
+                      if a.get(k) is None or b.get(k) is None:continue
+                      delta=b[k]-a[k];diffs[k].append(delta);row[k+"_delta"]=delta
+                  pairs.append(row)
+              d={}
+              for k,v in diffs.items():
+                  if not v:continue
+                  boot=sorted(st.mean(rng.choices(v,k=len(v))) for _ in range(5000))
+                  d[k]={"n":len(v),"mean":st.mean(v),"bootstrap_95":[boot[124],boot[4874]]}
+              out["paired_latency_delta"][name]=d
+          with open("summary/paired.csv","w") as f:
+              w=csv.DictWriter(f,fieldnames=["replicate","contrast",*(k+"_delta" for k in metrics)]);w.writeheader();w.writerows(pairs)
+          out["complete"]=len(rows)==40 and len({(r["replicate"],r["transport"],r["mode"]) for r in rows})==40 and out["passed"]==40 and len(pairs)==40 and os.environ["JOB_RESULT"]=="success"
+          Path("summary/aggregate.json").write_text(json.dumps(out,indent=2))
+          print(json.dumps(out,indent=2))
+          if not out["complete"]: raise SystemExit("Incomplete trial series; partial evidence retained")
+          PY
+      - name: Preserve summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-transport-summary
+          path: summary/
+          retention-days: 90
