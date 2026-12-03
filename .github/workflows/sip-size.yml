@@ -1,0 +1,166 @@
+name: SIP KIE direct report size study
+on:
+  push:
+    branches: [study/sip-kie-size]
+    paths: ['lab/**', '.github/workflows/sip-size.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1,2,3,4,5,6,7,8,9,10]
+        transport: [udp,tcp]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real SIP software
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euxo pipefail
+          mkdir -p results
+          installed=0
+          for attempt in 1 2 3; do
+            echo "Package installation attempt $attempt" | tee -a results/install.log
+            if sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update 2>&1 | tee -a results/install.log &&
+               sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends kamailio sip-tester tcpdump tshark 2>&1 | tee -a results/install.log &&
+               command -v kamailio && command -v sipp && command -v tcpdump && command -v tshark; then
+              installed=1
+              break
+            fi
+            sleep "$((attempt * 3))"
+          done
+          test "$installed" -eq 1
+          mkdir -p results
+          dpkg-query -W kamailio sip-tester tcpdump tshark > results/versions.txt
+          uname -a >> results/versions.txt
+          lscpu > results/cpu.txt
+      - name: Verify installed versions and proxy configuration
+        run: |
+          set -euxo pipefail
+          kamailio -V 2>&1 | tee -a results/versions.txt
+          # SIPp 3.7.2 intentionally returns EXIT_OTHER (99) for -v.
+          rc=0
+          sipp -v > results/sipp-version.txt 2>&1 || rc=$?
+          cat results/sipp-version.txt | tee -a results/versions.txt
+          echo "SIPp version command exit: $rc"
+          test "$rc" -eq 0 || test "$rc" -eq 99
+          grep -q "SIPp v" results/sipp-version.txt
+          sudo unshare -n bash -c 'ip link set lo up; kamailio -c -E -f "$PWD/lab/kamailio_transport.cfg"' 2>&1 | tee results/kamailio-config-check.log
+      - name: Randomized direct size probes in isolated namespaces
+        env:
+          REPLICATE: ${{ matrix.replicate }}
+          TRANSPORT: ${{ matrix.transport }}
+        run: |
+          set -uo pipefail
+          rc=0
+          sizes=$(python3 -c 'import random,sys; p=[128,256,512,768,1024,2048,4096,8192,16384,32768]; random.Random(int(sys.argv[1])).shuffle(p); print(*p)' "$REPLICATE")
+          for size in $sizes; do
+            out=results/$size
+            mkdir -p "$out"
+            sudo unshare -n bash -c '
+              set -euo pipefail
+              ip link set lo up
+              out=results/$2
+              ip addr show > "$out/network.txt"
+              ip route show >> "$out/network.txt"
+              kamailio -DD -E -f "$PWD/lab/kamailio_transport.cfg" > "$out/kamailio.log" 2>&1 &
+              proxy=$!
+              tcpdump -i lo -B 65536 -U -s 0 -w "$out/traffic.pcap" "(udp or tcp) and (port 5060 or port 5070 or port 5080 or port 5090 or port 5091)" > "$out/capture.log" 2>&1 &
+              cap=$!
+              cleanup() { sleep 4; kill -INT "$cap" 2>/dev/null || true; wait "$cap" || true; kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; }
+              trap cleanup EXIT
+              sleep 2
+              kill -0 "$proxy"
+              kill -0 "$cap"
+              timeout 40 python3 -u lab/sip_size.py --replicate "$1" --size "$2" --transport "$3" --out "$out"
+            ' bash "$REPLICATE" "$size" "$TRANSPORT" || rc=1
+            sudo chown -R "$(id -u):$(id -g)" "$out"
+            if [ "$rc" -ne 0 ]; then
+              for log in kamailio uas uac; do
+                if test -f "$out/$log.log"; then tail -60 "$out/$log.log"; fi
+              done
+            fi
+          done
+          exit "$rc"
+      - name: Independently decode and validate packet captures
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=0
+          for size in 128 256 512 768 1024 2048 4096 8192 16384 32768; do
+            out=results/$size
+            if ! test -s "$out/traffic.pcap"; then rc=1; continue; fi
+            tshark -r "$out/traffic.pcap" -Y "tcp.len > 0 || udp.length > 8" -T fields -E occurrence=f -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e udp.srcport -e udp.dstport -e udp.payload -e tcp.stream -e tcp.seq -e tcp.payload > "$out/transport_frames.tsv" || rc=1
+            cat "$out/capture.log"
+            if ! grep -Fxq '0 packets dropped by kernel' "$out/capture.log"; then
+              echo "Capture loss or missing capture accounting"
+              rc=1
+              continue
+            fi
+            python3 lab/check_size_pcap.py "$out" || rc=1
+          done
+          exit "$rc"
+      - name: Preserve raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-size-${{ matrix.transport }}-${{ matrix.replicate }}
+          path: results/
+          retention-days: 90
+  aggregate:
+    needs: pilot
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sip-size-*
+          path: collected
+      - name: Summarize direct report size outcomes
+        env:
+          JOB_RESULT: ${{ needs.pilot.result }}
+        run: |
+          mkdir -p summary
+          python3 - <<'PY'
+          import json,os,csv,statistics as st
+          from pathlib import Path
+          rows=[]
+          for p in Path("collected").glob("*/*/metrics.json"):
+              m=json.loads(p.read_text())
+              q=p.with_name("pcap_metrics.json")
+              if q.exists():m.update(json.loads(q.read_text()))
+              rows.append(m)
+          rows.sort(key=lambda r:(r["transport"],r["size"],r["replicate"]))
+          count=("attempted","verified","timeouts","transport_errors","sip_rejected","integrity_errors","kie_verified","master_to_proxy","proxy_to_slave","slave_to_proxy","proxy_to_master","calls_expected","uac_success","uas_success","unique_invite","unique_invite_2xx","unique_ack","unique_bye")
+          metrics=("base64_bytes","prepared_response_bytes","received_response_bytes","median_rtt_ms","p95_rtt_ms")
+          with open("summary/trials.csv","w") as f:
+              w=csv.DictWriter(f,fieldnames=["replicate","transport","size","passed","pcap_verified",*count,*metrics],extrasaction="ignore");w.writeheader();w.writerows(rows)
+          out={"trials":len(rows),"passed":sum(bool(r["passed"] and r.get("pcap_verified")) for r in rows),"groups":{},"failed_trials":[{k:r.get(k) for k in ("replicate","transport","size","passed","pcap_verified","responder_errors")} for r in rows if not(r["passed"] and r.get("pcap_verified"))]}
+          for t in ("udp","tcp"):
+              out["groups"][t]={}
+              for size in (128,256,512,768,1024,2048,4096,8192,16384,32768):
+                  rr=[r for r in rows if r["transport"]==t and r["size"]==size]
+                  d={"trials":len(rr),"passed":sum(bool(r["passed"] and r.get("pcap_verified")) for r in rr)}
+                  for k in count:d[k]=sum(r.get(k,0) for r in rr)
+                  for k in metrics:
+                      v=[r[k] for r in rr if r.get(k) is not None];d["mean_run_"+k]=st.mean(v) if v else None
+                  d["delivery_fraction"]=d["verified"]/d["attempted"] if d["attempted"] else None
+                  out["groups"][t][str(size)]=d
+          out["complete"]=len(rows)==200 and len({(r["replicate"],r["transport"],r["size"]) for r in rows})==200 and out["passed"]==200 and os.environ["JOB_RESULT"]=="success"
+          Path("summary/aggregate.json").write_text(json.dumps(out,indent=2))
+          print(json.dumps(out,indent=2))
+          if not out["complete"]: raise SystemExit("Incomplete trial series; partial evidence retained")
+          PY
+      - name: Preserve summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-size-summary
+          path: summary/
+          retention-days: 90
