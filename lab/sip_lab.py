@@ -141,13 +141,13 @@ def run():
     try:
         # Plain OPTIONS is an initial readiness check and not evidence of KIE delivery.
         query(master,0,0,None,"legacy");checks["plain_options_not_kie"]=True
-        server,sl=sipp_start("uas",["sipp","-sn","uas","-i",SLAVE[0],"-p","5070","-t","u1",
+        server,sl=sipp_start("uas",["sipp","-sn","uas","-i",SLAVE[0],"-p","5070","-t","u1","-bind_local",
             "-nostdin","-m",str(N),"-timeout","30s","-trace_stat","-stf","uas.csv","-trace_err"])
         time.sleep(.8)
         if server.poll() is not None:raise RuntimeError("SIPp UAS exited")
         started=time.time_ns()
         client,cl=sipp_start("uac",["sipp","127.0.0.2:5060","-sn","uac","-i",MASTER[0],"-p","5080",
-            "-t","u1","-nostdin","-m",str(N),"-r","5","-rp","1000","-d","150","-timeout","25s",
+            "-t","u1","-bind_local","-nostdin","-m",str(N),"-r","5","-rp","1000","-d","150","-timeout","25s",
             "-timeout_error","-trace_stat","-stf","uac.csv","-trace_err"])
         if a.mode=="coexistence":
             start=time.monotonic()
