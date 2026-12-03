@@ -1,0 +1,183 @@
+name: SIP TICD continuous laboratory observation acquisition
+on:
+  push:
+    branches: [study/sip-ticd-lab]
+    paths: ['lab/**', '.github/workflows/sip-ticd-acquire.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1,2,3,4,5,6,7,8,9,10]
+        transport: [udp,tcp]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real SIP software
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euxo pipefail
+          mkdir -p results
+          installed=0
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update 2>&1 | tee -a results/install.log &&
+               sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends kamailio sip-tester tcpdump tshark iproute2 2>&1 | tee -a results/install.log &&
+               command -v kamailio && command -v sipp && command -v tcpdump && command -v tshark; then
+              installed=1
+              break
+            fi
+            sleep "$((attempt * 3))"
+          done
+          test "$installed" -eq 1
+          sudo modprobe sch_netem || true
+          mkdir -p results
+          dpkg-query -W kamailio sip-tester tcpdump tshark > results/versions.txt
+          uname -a >> results/versions.txt
+          lscpu > results/cpu.txt
+      - name: Verify installed versions and proxy configuration
+        run: |
+          set -euxo pipefail
+          kamailio -V 2>&1 | tee -a results/versions.txt
+          # SIPp 3.7.2 intentionally returns EXIT_OTHER (99) for -v.
+          rc=0
+          sipp -v > results/sipp-version.txt 2>&1 || rc=$?
+          cat results/sipp-version.txt | tee -a results/versions.txt
+          echo "SIPp version command exit: $rc"
+          test "$rc" -eq 0 || test "$rc" -eq 99
+          grep -q "SIPp v" results/sipp-version.txt
+          sudo unshare -n bash -c 'ip link set lo up; kamailio -c -E -f "$PWD/lab/kamailio_transport.cfg"' 2>&1 | tee results/kamailio-config-check.log
+      - name: Randomized transport degradation phases in isolated namespaces
+        env:
+          REPLICATE: ${{ matrix.replicate }}
+          TRANSPORT: ${{ matrix.transport }}
+        run: |
+          set -uo pipefail
+          rc=0
+          phases=$(python3 -c 'import random,sys; p=["clean","jitter20","loss2"]; random.Random(int(sys.argv[1])).shuffle(p); print(" ".join(p))' "$REPLICATE")
+          echo "Randomized phase order: $phases"
+          for phase in $phases; do
+            transport=$TRANSPORT
+            out=results/$phase
+            mkdir -p "$out"
+            sudo unshare -n bash -c '
+              set -euo pipefail
+              ip link set lo up
+              out=results/$2
+              ip addr show > "$out/network.txt"
+              ip route show >> "$out/network.txt"
+              kamailio -DD -E -f "$PWD/lab/kamailio_transport.cfg" > "$out/kamailio.log" 2>&1 &
+              proxy=$!
+              tcpdump -i lo -B 65536 -U -s 0 -w "$out/traffic.pcap" "(udp or tcp) and (port 5060 or port 5070 or port 5080 or port 5090 or port 5091)" > "$out/capture.log" 2>&1 &
+              cap=$!
+              cleanup() { sleep 4; kill -INT "$cap" 2>/dev/null || true; wait "$cap" || true; kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; }
+              trap cleanup EXIT
+              sleep 2
+              kill -0 "$proxy"
+              kill -0 "$cap"
+              timeout 140 python3 -u lab/sip_ticd_acquire.py --replicate "$1" --scenario "$2" --mode coexistence --rate 20 --transport "$3" --out "$out"
+            ' bash "$REPLICATE" "$phase" "$transport" || rc=1
+            sudo chown -R "$(id -u):$(id -g)" "$out"
+            if [ "$rc" -ne 0 ]; then
+              for log in kamailio uas uac; do
+                if test -f "$out/$log.log"; then tail -60 "$out/$log.log"; fi
+              done
+            fi
+          done
+          exit "$rc"
+      - name: Independently decode and validate packet captures
+        if: always()
+        run: |
+          set -uo pipefail
+          rc=0
+          for phase in clean jitter20 loss2; do
+            out=results/$phase
+            if ! test -s "$out/traffic.pcap"; then rc=1; continue; fi
+            tshark -r "$out/traffic.pcap" -Y "tcp.len > 0 || udp.length > 8" -T fields -E occurrence=f -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e udp.srcport -e udp.dstport -e udp.payload -e tcp.stream -e tcp.seq -e tcp.payload > "$out/transport_frames.tsv" || rc=1
+            cat "$out/capture.log"
+            if ! grep -Fxq '0 packets dropped by kernel' "$out/capture.log"; then
+              echo "Capture loss or missing capture accounting in $out"
+              rc=1
+              continue
+            fi
+            if python3 lab/check_netem_pcap.py "$out"; then
+              python3 lab/extract_ticd_features.py "$out" || rc=1
+            else
+              rc=1
+            fi
+          done
+          exit "$rc"
+      - name: Preserve raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-ticd-acquire-${{ matrix.transport }}-${{ matrix.replicate }}
+          path: results/
+          retention-days: 90
+  aggregate:
+    needs: pilot
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sip-ticd-acquire-*
+          path: collected
+      - name: Validate continuous observations and freeze run-level split
+        env:
+          JOB_RESULT: ${{ needs.pilot.result }}
+        run: |
+          mkdir -p summary
+          python3 - <<'PY'
+          import json,os,csv
+          from pathlib import Path
+          metrics=[];rows=[]
+          for p in Path("collected").glob("*/*/metrics.json"):
+              m=json.loads(p.read_text())
+              q=p.with_name("pcap_metrics.json")
+              if q.exists():m.update(json.loads(q.read_text()))
+              q=p.with_name("feature_summary.json")
+              if q.exists():m["features"]=json.loads(q.read_text())
+              q=p.with_name("ticd_features.csv")
+              if q.exists():
+                  with q.open() as f: r=list(csv.DictReader(f))
+                  assert [int(x["interval"]) for x in r]==list(range(96))
+                  for x in r:
+                      assert int(x["replicate"])==m["replicate"] and x["scenario"]==m["scenario"] and x["transport"]==m["transport"]
+                      x["split"]="reference" if m["replicate"]<=4 else "calibration" if m["replicate"]<=7 else "test"
+                  rows.extend(r)
+              metrics.append(m)
+          rows.sort(key=lambda r:(r["transport"],int(r["replicate"]),r["scenario"],int(r["interval"])))
+          if rows:
+              with open("summary/features.csv","w") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          split={s:sum(r["split"]==s for r in rows) for s in ("reference","calibration","test")}
+          out={"trials":len(metrics),"passed":sum(bool(r["passed"] and r.get("pcap_verified") and r.get("features")) for r in metrics),"intervals":len(rows),"split":split,
+               "calls_expected":sum(r["calls_expected"] for r in metrics),"kie_attempted":sum(r["kie_attempted"] for r in metrics),"probe_attempted":sum(r["probe_attempted"] for r in metrics),
+               "failed_trials":[{k:r.get(k) for k in ("replicate","transport","scenario","passed","pcap_verified","errors")} for r in metrics if not(r["passed"] and r.get("pcap_verified") and r.get("features"))],
+               "groups":{},"source":"real SIP exchange, synthetic KIE payload, offline derived report features","scope":"single proxy, accelerated one-second windows; not full TICD validation"}
+          for t in ("udp","tcp"):
+              out["groups"][t]={}
+              for scenario in ("clean","jitter20","loss2"):
+                  rr=[r for r in metrics if r["transport"]==t and r["scenario"]==scenario]
+                  d={"trials":len(rr),"passed":sum(bool(r["passed"] and r.get("pcap_verified") and r.get("features")) for r in rr)}
+                  for k in ("uac_success","calls_expected","kie_attempted","kie_completed","probe_attempted","probe_on_time","netem_drops"):d[k]=sum(r.get(k,0) for r in rr)
+                  for k in ("observed_invite","upstream_200","matched_ack","ack_deficit","passive_sent","passive_received"):d[k]=sum(r.get("features",{}).get(k,0) for r in rr)
+                  out["groups"][t][scenario]=d
+          out["complete"]=len(metrics)==60 and len({(r["replicate"],r["transport"],r["scenario"]) for r in metrics})==60 and out["passed"]==60 and len(rows)==5760 and split=={"reference":2304,"calibration":1728,"test":1728} and out["kie_attempted"]==out["probe_attempted"]==28800 and os.environ["JOB_RESULT"]=="success"
+          Path("summary/aggregate.json").write_text(json.dumps(out,indent=2))
+          print(json.dumps(out,indent=2))
+          if not out["complete"]:raise SystemExit("Incomplete continuous observation series; partial evidence retained")
+          PY
+      - name: Preserve observation corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-ticd-acquire-summary
+          path: summary/
+          retention-days: 90
