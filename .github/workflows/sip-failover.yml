@@ -20,8 +20,20 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends kamailio sip-tester tcpdump tshark
+          set -euxo pipefail
+          mkdir -p results
+          installed=0
+          for attempt in 1 2 3; do
+            echo "Package installation attempt $attempt" | tee -a results/install.log
+            if sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update 2>&1 | tee -a results/install.log &&
+               sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends kamailio sip-tester tcpdump tshark 2>&1 | tee -a results/install.log &&
+               command -v kamailio && command -v sipp && command -v tcpdump && command -v tshark; then
+              installed=1
+              break
+            fi
+            sleep "$((attempt * 3))"
+          done
+          test "$installed" -eq 1
           mkdir -p results
           dpkg-query -W kamailio sip-tester tcpdump tshark > results/versions.txt
           uname -a >> results/versions.txt
