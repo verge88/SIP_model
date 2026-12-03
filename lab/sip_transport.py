@@ -74,7 +74,11 @@ def responder(sock):
     while not stop.is_set():
         try:raw,peer=sock.recvfrom(65535)
         except socket.timeout:continue
-        except OSError:break
+        except OSError as exc:
+            if not stop.is_set():errors.append(repr(exc))
+            break
+        except Exception as exc:
+            errors.append(repr(exc));break
         try:
             if peer!=PROXY:raise ValueError("unexpected source")
             start,h=parse(raw)
@@ -99,7 +103,7 @@ def query(sock,n,k,value,expect):
     call=secrets.token_hex(12)+"@lab.invalid"
     branch="z9hG4bK"+secrets.token_hex(10)
     lines=["OPTIONS sip:monitor@127.0.0.3:5091 SIP/2.0",
-           "Via: SIP/2.0/UDP 127.0.0.1:5090;branch="+branch,
+           f"Via: SIP/2.0/{VIA_TRANSPORT} 127.0.0.1:5090;branch="+branch,
            "Max-Forwards: 70","From: <sip:master@lab.invalid>;tag=lab-master",
            "To: <sip:monitor@lab.invalid>","Call-ID: "+call,"CSeq: 1 OPTIONS",
            "Contact: <sip:master@127.0.0.1:5090>"]
@@ -246,7 +250,7 @@ class StreamListener:
     def recvfrom(self,limit):
         if self.active is None:
             conn,peer=self.listener.accept()
-            if peer[0]!=PROXY[0]:conn.close();raise ValueError("unexpected TCP peer")
+            if peer[0]!=PROXY[0]:conn.close();raise ValueError(f"unexpected TCP peer {peer!r}; expected {PROXY[0]}")
             conn.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);conn.settimeout(.1)
             self.active=StreamSocket(conn)
         return self.active.recvfrom(limit)
