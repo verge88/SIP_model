@@ -1,0 +1,40 @@
+name: SIP TICD held-out laboratory channel evaluation
+on:
+  push:
+    branches: [study/sip-ticd-evaluation]
+    paths: ['lab/evaluate_ticd_lab.py', '.github/workflows/sip-ticd-evaluation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch complete observation corpus by immutable artifact ID
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47143939674
+          artifact-ids: '15749022847'
+          path: input
+      - name: Validate source and execute preregistered evaluation
+        run: |
+          set -euxo pipefail
+          test -f input/features.csv
+          test -f input/aggregate.json
+          mkdir -p results
+          sha256sum input/features.csv input/aggregate.json > results/source_sha256.txt
+          git rev-parse HEAD > results/evaluation_commit.txt
+          printf '%s\n' '47143939674' '15749022847' > results/source_identifiers.txt
+          python3 -m py_compile lab/evaluate_ticd_lab.py
+          python3 -u lab/evaluate_ticd_lab.py --input input --out results
+      - name: Preserve evaluation results and frozen calibration
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sip-ticd-lab-evaluation-summary
+          path: results/
+          retention-days: 90
