@@ -2,7 +2,7 @@ name: Train SIP attack and fault classifier
 on:
   push:
     branches: [study/sip-cause-training]
-    paths: ['lab/train_sip_cause.py', '.github/workflows/sip-cause.yml']
+    paths: ['lab/train_sip_cause.py', 'lab/train_sip_history.py', '.github/workflows/sip-cause.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,6 +24,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install scikit-learn==1.6.1 joblib==1.4.2
       - run: python lab/train_sip_cause.py
+      - run: python lab/train_sip_history.py
       - uses: actions/upload-artifact@v4
         with:
           name: sip-cause-model
