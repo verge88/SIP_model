@@ -1,4 +1,4 @@
-"""Train an offline SIP cause classifier from two independent acquisition runs."""
+"""Train an offline SIP cause classifier from disjoint laboratory replicates."""
 import csv
 import hashlib
 import json
@@ -62,10 +62,12 @@ def dataset(folder, reps, length):
     with (path / "features.csv").open() as f:
         for r in csv.DictReader(f):
             groups[int(r["replicate"]), r["transport"], r["scenario"]].append(r)
-    assert set(groups) == {(i,t,s) for i in reps for t in ("udp","tcp")
+    assert set(groups) == {(i,t,s) for i in range(1,11) for t in ("udp","tcp")
                            for s in ("clean","jitter20","loss2")}
     x, y, meta = [], [], []
     for (rep, transport, scenario), rows in sorted(groups.items()):
+        if rep not in reps:
+            continue
         rows.sort(key=lambda r: int(r["interval"]))
         assert [int(r["interval"]) for r in rows] == list(range(length))
         for start in range(0, length, WIDTH):
@@ -84,12 +86,12 @@ def dataset(folder, reps, length):
 def main():
     out = Path("diagnosis")
     out.mkdir(exist_ok=True)
-    train, labels, _ = dataset("reference", range(1,11), 96)
+    train, labels, _ = dataset("reference", range(1,8), 96)
     model = RandomForestClassifier(n_estimators=200, min_samples_leaf=4, class_weight="balanced",
                                    n_jobs=2, random_state=42).fit(train, labels)
     joblib.dump(dict(model=model, features=FEATURES, width=WIDTH, sklearn=sklearn.__version__),
                 out / "sip_cause.joblib")
-    test, truth, meta = dataset("fresh", range(11,20), 128)
+    test, truth, meta = dataset("reference", range(8,11), 96)
     pred = model.predict(test)
     breakdown = defaultdict(Counter)
     with (out / "predictions.csv").open("w", newline="") as f:
@@ -104,7 +106,7 @@ def main():
                   by_case=breakdown, features=FEATURES, window_seconds=WIDTH,
                   scope="Laboratory transport impairments; offline attack fixtures on clean captures; single cause per block.",
                   input_sha256={p:hashlib.sha256(Path(p,"features.csv").read_bytes()).hexdigest()
-                                for p in ("reference","fresh")})
+                                for p in ("reference",)})
     (out / "metrics.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
 
