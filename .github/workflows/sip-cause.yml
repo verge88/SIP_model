@@ -1,0 +1,38 @@
+name: Train SIP attack and fault classifier
+on:
+  push:
+    branches: [study/sip-cause-training]
+    paths: ['lab/train_sip_cause.py', '.github/workflows/sip-cause.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47143939674
+          name: sip-ticd-acquire-summary
+          path: reference
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47162653018
+          name: sip-ticd-fresh-summary
+          path: fresh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scikit-learn==1.6.1 joblib==1.4.2
+      - run: python lab/train_sip_cause.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sip-cause-model
+          path: diagnosis/
+          if-no-files-found: error
+          retention-days: 90
